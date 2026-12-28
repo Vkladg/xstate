@@ -499,11 +499,17 @@ function persistEventFromLogic<
         const restored = event.state ? restoreEvents(event.state) : undefined;
         const _persist = { ...snapshot._persist, hydrated: true };
         if (!restored) {
+          // Events sent before hydration are not in the history, so replay has
+          // to start from the context they produced.
+          const hasUnsavedChanges =
+            !snapshot._persist?.hydrated && snapshot[PERSIST_REVISION];
           return [
             {
               ...snapshot,
               _persistEvents: snapshot._persistEvents ?? [],
-              _persistCheckpoint: snapshot._persistCheckpoint ?? null,
+              _persistCheckpoint: hasUnsavedChanges
+                ? snapshot.context
+                : (snapshot._persistCheckpoint ?? null),
               _persist
             },
             []

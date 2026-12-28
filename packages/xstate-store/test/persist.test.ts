@@ -1422,6 +1422,33 @@ describe('persist - strategy: event', () => {
     expect(isHydrated(store)).toBe(true);
   });
 
+  it.each([
+    ['storage is empty', null],
+    ['stored data cannot be read', 'not json']
+  ])(
+    'keeps changes made before hydration when %s',
+    async (_name, storedValue) => {
+      const storage = createAsyncMockStorage();
+      if (storedValue !== null) await storage.setItem('test', storedValue);
+      const makeStore = () =>
+        createStore({
+          context: { count: 0 },
+          on: { inc: (ctx) => ({ count: ctx.count + 1 }) }
+        }).with(persist({ name: 'test', storage, strategy: 'event' }));
+
+      const store = makeStore();
+      store.trigger.inc();
+      await rehydrateStore(store);
+      store.trigger.inc();
+      await flushStorage(store);
+      expect(store.getSnapshot().context.count).toBe(2);
+
+      const restored = makeStore();
+      await rehydrateStore(restored);
+      expect(restored.getSnapshot().context.count).toBe(2);
+    }
+  );
+
   it('should continue accumulating events after rehydration', () => {
     const storage = createMockStorage();
 
