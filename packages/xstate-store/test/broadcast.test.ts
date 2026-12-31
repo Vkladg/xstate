@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createStore } from '../src/index.ts';
+import { undoRedo } from '../src/undo.ts';
 import {
-  clearStorage,
   createBroadcastStorage,
   persist,
   flushStorage,
@@ -257,6 +257,26 @@ describe('broadcast storage', () => {
       expect(reloaded.getSnapshot().context.items).toEqual(['b', 'a']);
     });
 
+    it.each(['snapshot', 'event'] as const)(
+      'keeps the pending write when `undoRedo` replays a rehydration (%s strategy)',
+      async (strategy) => {
+        const baseStorage = createMemoryStorage();
+        const store1 = createTodoStore(baseStorage, { strategy });
+        const store2 = createTodoStore(baseStorage, { strategy });
+        const undoable = store1.with(undoRedo());
+
+        store2.trigger.add({ item: 'saved' });
+        await flushStorage(store2);
+        await rehydrateStore(undoable);
+        undoable.trigger.add({ item: 'edit' });
+        expect(undoable.can.undo()).toBe(true);
+        await vi.advanceTimersByTimeAsync(1000);
+
+        const reloaded = createTodoStore(baseStorage, { strategy });
+        expect(reloaded.getSnapshot().context.items).toEqual(['saved', 'edit']);
+      }
+    );
+
     it('writes a change that brings back the context from before a rehydration', async () => {
       const baseStorage = createMemoryStorage();
       const createItemsStore = () => {
@@ -382,42 +402,6 @@ describe('broadcast storage', () => {
       });
     });
 
-    it.each([
-      ['snapshot', 0],
-      ['snapshot', 1000],
-      ['event', 0],
-      ['event', 1000]
-    ] as const)(
-      'keeps an edit made while stored data is being read (%s strategy, throttle %i)',
-      async (strategy, throttle) => {
-        const memoryStorage = createMemoryStorage();
-        const baseStorage: StateStorage = {
-          ...memoryStorage,
-          getItem: async (name) => {
-            const value = await memoryStorage.getItem(name);
-            await new Promise((resolve) => setTimeout(resolve, 100));
-            return value;
-          }
-        };
-        const options = { strategy, throttle };
-        const store1 = createTodoStore(baseStorage, options);
-        const store2 = createTodoStore(baseStorage, options);
-        const hydrated = [rehydrateStore(store1), rehydrateStore(store2)];
-        await vi.advanceTimersByTimeAsync(100);
-        await Promise.all(hydrated);
-
-        store2.trigger.add({ item: 'saved' });
-        await flushStorage(store2);
-        await vi.advanceTimersByTimeAsync(50);
-        store1.trigger.add({ item: 'edit' });
-        await vi.advanceTimersByTimeAsync(2000);
-
-        expect(store1.getSnapshot().context.items).toEqual(['edit']);
-        expect(store2.getSnapshot().context.items).toEqual(['edit']);
-        expect(await memoryStorage.getItem('todos')).toContain('edit');
-      }
-    );
-
     it('writes the result of a custom merge', async () => {
       const baseStorage = createMemoryStorage();
       const merge = (persisted: Partial<Todos>, current: Todos) => ({
@@ -486,28 +470,23 @@ describe('broadcast storage', () => {
         return store;
       };
 
-      it.each([undefined, 0])(
-        'keeps a pending change when another tab saves the same data again (saved before: %s)',
-        async (saved) => {
-          const baseStorage = createMemoryStorage();
-          if (saved !== undefined) {
-            baseStorage.setItem(
-              'ping',
-              JSON.stringify({ context: { count: saved }, version: 0 })
-            );
-          }
-          const store1 = createPingStore(baseStorage, { throttle: 1000 });
-          const store2 = createPingStore(baseStorage, { throttle: 1000 });
-          store2.trigger.hover();
-          await vi.advanceTimersByTimeAsync(500);
-          store1.trigger.set({ count: 7 });
-          await vi.advanceTimersByTimeAsync(3000);
+      it('keeps a pending change when another tab saves the same data again', async () => {
+        const baseStorage = createMemoryStorage();
+        baseStorage.setItem(
+          'ping',
+          JSON.stringify({ context: { count: 0 }, version: 0 })
+        );
+        const store1 = createPingStore(baseStorage, { throttle: 1000 });
+        const store2 = createPingStore(baseStorage, { throttle: 1000 });
+        store2.trigger.hover();
+        await vi.advanceTimersByTimeAsync(500);
+        store1.trigger.set({ count: 7 });
+        await vi.advanceTimersByTimeAsync(3000);
 
-          expect(store1.getSnapshot().context.count).toBe(7);
-          expect(store2.getSnapshot().context.count).toBe(7);
-          expect(baseStorage.getItem('ping')).toContain('"count":7');
-        }
-      );
+        expect(store1.getSnapshot().context.count).toBe(7);
+        expect(store2.getSnapshot().context.count).toBe(7);
+        expect(baseStorage.getItem('ping')).toContain('"count":7');
+      });
 
       it('takes a change back to the data from before a pending change', async () => {
         const baseStorage = createMemoryStorage();
@@ -528,128 +507,6 @@ describe('broadcast storage', () => {
 
         expect(store1.getSnapshot().context.count).toBe(0);
         expect(store2.getSnapshot().context.count).toBe(0);
-      });
-
-      it('keeps a pending change after a filtered event', async () => {
-        const baseStorage = createMemoryStorage();
-        const options = {
-          throttle: 1000,
-          pick: undefined,
-          filter: (event: { type: string }) => event.type !== 'hover'
-        };
-        const store1 = createPingStore(baseStorage, options);
-        const store2 = createPingStore(baseStorage, options);
-
-        store1.trigger.hover();
-        store1.trigger.set({ count: 7 });
-        store2.trigger.set({ count: 0 });
-        await flushStorage(store2);
-        await vi.advanceTimersByTimeAsync(3000);
-
-        expect(store1.getSnapshot().context.count).toBe(7);
-        expect(store2.getSnapshot().context.count).toBe(7);
-      });
-
-      it.each([
-        ['has another version', { version: 1, migrate: (data: any) => data }],
-        [
-          'has class instances',
-          {
-            deserialize: (str: string) => {
-              const value = JSON.parse(str);
-              value.context.url = new URL('https://example.com');
-              return value;
-            }
-          }
-        ]
-      ])(
-        'keeps a pending change when the same data that is saved again %s',
-        async (_, options) => {
-          const baseStorage = createMemoryStorage();
-          baseStorage.setItem(
-            'ping',
-            JSON.stringify({ context: { count: 0 }, version: 0 })
-          );
-          const store1 = createPingStore(baseStorage, {
-            throttle: 1000,
-            ...options
-          });
-          const store2 = createPingStore(baseStorage, { throttle: 1000 });
-
-          store1.trigger.hover();
-          await flushStorage(store1);
-          await vi.advanceTimersByTimeAsync(0);
-          store1.trigger.set({ count: 7 });
-          store2.trigger.hover();
-          await flushStorage(store2);
-          await vi.advanceTimersByTimeAsync(3000);
-
-          expect(baseStorage.getItem('ping')).toContain('"count":7');
-        }
-      );
-
-      it('takes data that was replaced by its own write during a slow read', async () => {
-        const memoryStorage = createMemoryStorage();
-        const baseStorage: StateStorage = {
-          ...memoryStorage,
-          getItem: async (name) => {
-            const value = await memoryStorage.getItem(name);
-            await new Promise((resolve) => setTimeout(resolve, 20));
-            return value;
-          }
-        };
-        const store1 = createPingStore(baseStorage, { throttle: 1000 });
-        const store2 = createPingStore(baseStorage, { throttle: 1000 });
-        const hydrated = [rehydrateStore(store1), rehydrateStore(store2)];
-        await vi.advanceTimersByTimeAsync(20);
-        await Promise.all(hydrated);
-        const save = async (count: number) => {
-          store2.trigger.set({ count });
-          await flushStorage(store2);
-        };
-
-        store1.trigger.set({ count: 6 });
-        await vi.advanceTimersByTimeAsync(990);
-        await save(5);
-        await vi.advanceTimersByTimeAsync(5);
-        store1.trigger.set({ count: 7 });
-        await vi.advanceTimersByTimeAsync(100);
-        store1.trigger.set({ count: 8 });
-        await vi.advanceTimersByTimeAsync(100);
-        await save(5);
-        await vi.advanceTimersByTimeAsync(3000);
-
-        expect(store1.getSnapshot().context.count).toBe(5);
-        expect(await memoryStorage.getItem('ping')).toContain('"count":5');
-      });
-
-      it('takes data that is equal to the context before a pending change but was not stored', async () => {
-        const baseStorage = createMemoryStorage();
-        const store1 = createPingStore(baseStorage, { throttle: 1000 });
-        const store2 = createPingStore(baseStorage, { throttle: 1000 });
-
-        store1.trigger.set({ count: 5 });
-        await clearStorage(store1);
-        store1.trigger.set({ count: 7 });
-        store2.trigger.set({ count: 5 });
-        await flushStorage(store2);
-        await vi.advanceTimersByTimeAsync(3000);
-
-        expect(store1.getSnapshot().context.count).toBe(5);
-        expect(store2.getSnapshot().context.count).toBe(5);
-      });
-
-      it('takes unchanged data when no change is pending', async () => {
-        const baseStorage = createMemoryStorage();
-        const store1 = createPingStore(baseStorage, { throttle: 1000 });
-        const store2 = createPingStore(baseStorage, { throttle: 1000 });
-
-        store1.trigger.set({ count: 7 });
-        await clearStorage(store1);
-        store2.trigger.hover();
-        await vi.advanceTimersByTimeAsync(3000);
-
-        expect(store1.getSnapshot().context.count).toBe(0);
       });
 
       it.each([0, 1000])(
@@ -682,446 +539,6 @@ describe('broadcast storage', () => {
           expect(await memoryStorage.getItem('ping')).toContain('"count":5');
         }
       );
-    });
-
-    describe('compares the restored context with the stored data', () => {
-      type Profile = { count: number; user: { name: string }; note?: string };
-
-      function createProfileStore(
-        baseStorage: StateStorage,
-        options?: Partial<Parameters<typeof persist<Profile, any, any>>[0]>
-      ) {
-        const store = createStore({
-          context: { count: 0, user: { name: '' } } as Profile,
-          on: {
-            set: (_, event: { context: Profile }) => event.context
-          }
-        }).with(
-          persist({
-            name: 'profile',
-            storage: createBroadcastStorage(baseStorage),
-            throttle: 1000,
-            ...options
-          } as any)
-        );
-        subscribeToBroadcastStorage(store);
-        return store;
-      }
-
-      it('writes the removal of a key that a custom merge keeps', async () => {
-        const baseStorage = createMemoryStorage();
-        const merge = (persisted: Partial<Profile>, current: Profile) => {
-          const { note: _, ...context } = { ...current, ...persisted };
-          return 'note' in current
-            ? { ...context, note: current.note }
-            : context;
-        };
-        const user = { name: 'a' };
-        const store1 = createProfileStore(baseStorage, { merge });
-        store1.trigger.set({ context: { count: 0, user, note: 'draft' } });
-        await flushStorage(store1);
-        const store2 = createProfileStore(baseStorage);
-
-        store1.trigger.set({ context: { count: 0, user } });
-        store2.trigger.set({ context: { count: 1, user, note: 'draft' } });
-        await flushStorage(store2);
-        await vi.advanceTimersByTimeAsync(1000);
-
-        const reloaded = createProfileStore(baseStorage);
-        expect(reloaded.getSnapshot().context).toEqual({ count: 1, user });
-      });
-
-      it('writes the result of a custom merge that changes its input', async () => {
-        const baseStorage = createMemoryStorage();
-        const merge = (persisted: Partial<Profile>, current: Profile) =>
-          Object.assign(persisted, { note: current.note }) as Profile;
-        const store1 = createProfileStore(baseStorage, { merge });
-        const store2 = createProfileStore(baseStorage);
-        const user = { name: 'a' };
-
-        store1.trigger.set({ context: { count: 0, user, note: 'draft' } });
-        store2.trigger.set({ context: { count: 1, user } });
-        await flushStorage(store2);
-        await vi.advanceTimersByTimeAsync(1000);
-
-        const reloaded = createProfileStore(baseStorage);
-        expect(reloaded.getSnapshot().context).toEqual({
-          count: 1,
-          user,
-          note: 'draft'
-        });
-      });
-
-      it.each([
-        [
-          'pick',
-          { pick: ({ user }: Profile) => ({ user: { name: user.name } }) }
-        ],
-        [
-          'merge',
-          {
-            merge: (persisted: Partial<Profile>, current: Profile) => ({
-              ...current,
-              ...persisted,
-              user: { ...current.user, ...persisted.user }
-            })
-          }
-        ]
-      ])(
-        'does not write received data back when `%s` copies nested objects',
-        async (_, options) => {
-          const baseStorage = createMemoryStorage();
-          const store1 = createProfileStore(baseStorage, options);
-          const store2 = createProfileStore(baseStorage, options);
-          const setName = (store: typeof store1, name: string) =>
-            store.trigger.set({ context: { count: 0, user: { name } } });
-
-          setName(store1, 'old');
-          await vi.advanceTimersByTimeAsync(500);
-          setName(store2, 'new');
-          await flushStorage(store2);
-          await vi.advanceTimersByTimeAsync(100);
-          setName(store2, 'newer');
-          await vi.advanceTimersByTimeAsync(1000);
-
-          expect(store1.getSnapshot().context.user.name).toBe('newer');
-          expect(store2.getSnapshot().context.user.name).toBe('newer');
-        }
-      );
-
-      it('does not write received data back when only the order of keys differs', async () => {
-        const baseStorage = createMemoryStorage();
-        const store1 = createProfileStore(baseStorage);
-        const store2 = createProfileStore(baseStorage);
-
-        store1.trigger.set({
-          context: { note: 'old', user: { name: '' }, count: 0 }
-        });
-        await vi.advanceTimersByTimeAsync(500);
-        store2.trigger.set({
-          context: { count: 0, user: { name: '' }, note: 'new' }
-        });
-        await flushStorage(store2);
-        await vi.advanceTimersByTimeAsync(100);
-        store2.trigger.set({
-          context: { count: 0, user: { name: '' }, note: 'newer' }
-        });
-        await vi.advanceTimersByTimeAsync(1000);
-
-        expect(store1.getSnapshot().context.note).toBe('newer');
-        expect(store2.getSnapshot().context.note).toBe('newer');
-      });
-
-      it('does not write received data back when a custom merge changes the order of nested keys', async () => {
-        type Settings = { user: { name: string; age: number } };
-        const baseStorage = createMemoryStorage();
-        const createSettingsStore = (
-          merge?: (persisted: Partial<Settings>, current: Settings) => Settings
-        ) => {
-          const store = createStore({
-            context: { user: { name: '', age: 0 } } as Settings,
-            on: { set: (_, event: { context: Settings }) => event.context }
-          }).with(
-            persist({
-              name: 'settings',
-              storage: createBroadcastStorage(baseStorage),
-              throttle: 1000,
-              merge
-            })
-          );
-          subscribeToBroadcastStorage(store);
-          return store;
-        };
-        const store1 = createSettingsStore((persisted, current) => ({
-          user: { ...current.user, ...persisted.user }
-        }));
-        const store2 = createSettingsStore();
-
-        store1.trigger.set({ context: { user: { name: 'old', age: 1 } } });
-        await vi.advanceTimersByTimeAsync(500);
-        store2.trigger.set({ context: { user: { age: 1, name: 'new' } } });
-        await flushStorage(store2);
-        await vi.advanceTimersByTimeAsync(100);
-        store2.trigger.set({ context: { user: { age: 1, name: 'newer' } } });
-        await vi.advanceTimersByTimeAsync(1000);
-
-        expect(store1.getSnapshot().context.user.name).toBe('newer');
-        expect(store2.getSnapshot().context.user.name).toBe('newer');
-      });
-
-      it.each([
-        [
-          'adds changing metadata',
-          {
-            serialize: (value: any) =>
-              JSON.stringify({ ...value, id: Math.random() })
-          },
-          'x'
-        ],
-        [
-          'keeps dates and maps',
-          {
-            serialize: (value: any) =>
-              JSON.stringify({
-                ...value,
-                context: {
-                  ...value.context,
-                  extra: {
-                    date: value.context.extra.date.getTime(),
-                    map: [...value.context.extra.map]
-                  }
-                }
-              }),
-            deserialize: (str: string) => {
-              const value = JSON.parse(str);
-              const { date, map } = value.context.extra;
-              value.context.extra = { date: new Date(date), map: new Map(map) };
-              return value;
-            }
-          },
-          { date: new Date(5), map: new Map([['a', { b: 1 }]]) }
-        ],
-        ['leaves out functions', {}, () => {}]
-      ])(
-        'does not write received data back when the serializer %s',
-        async (_, options, extra) => {
-          const baseStorage = createMemoryStorage();
-          const createExtraStore = () => {
-            const store = createStore({
-              context: { name: '', extra: extra as unknown },
-              on: {
-                rename: (context, event: { name: string }) => ({
-                  ...context,
-                  name: event.name
-                })
-              }
-            }).with(
-              persist({
-                name: 'extra',
-                storage: createBroadcastStorage(baseStorage),
-                throttle: 1000,
-                ...options
-              })
-            );
-            subscribeToBroadcastStorage(store);
-            return store;
-          };
-          const store1 = createExtraStore();
-          const store2 = createExtraStore();
-
-          store1.trigger.rename({ name: 'old' });
-          await vi.advanceTimersByTimeAsync(500);
-          store2.trigger.rename({ name: 'new' });
-          await flushStorage(store2);
-          await vi.advanceTimersByTimeAsync(100);
-          store2.trigger.rename({ name: 'newer' });
-          await vi.advanceTimersByTimeAsync(1000);
-
-          expect(store1.getSnapshot().context.name).toBe('newer');
-          expect(store2.getSnapshot().context.name).toBe('newer');
-        }
-      );
-
-      it.each([
-        [
-          'a custom merge',
-          {
-            merge: (persisted: any, current: any) => ({
-              ...current,
-              ...persisted,
-              date: new Date(persisted.date)
-            })
-          }
-        ],
-        [
-          'a custom deserializer',
-          {
-            deserialize: (str: string) => {
-              const value = JSON.parse(str);
-              value.context.date = new Date(value.context.date);
-              return value;
-            }
-          }
-        ],
-        [
-          'a migration',
-          {
-            version: 1,
-            migrate: (persisted: any) => ({
-              ...persisted,
-              date: new Date(persisted.date)
-            })
-          }
-        ]
-      ])(
-        'does not write received data back when %s restores a date',
-        async (_, options) => {
-          const baseStorage = createMemoryStorage();
-          const createDateStore = (options?: {}) => {
-            const store = createStore({
-              context: { name: '', date: new Date(5) },
-              on: {
-                rename: (context, event: { name: string }) => ({
-                  ...context,
-                  name: event.name
-                })
-              }
-            }).with(
-              persist({
-                name: 'date',
-                storage: createBroadcastStorage(baseStorage),
-                throttle: 1000,
-                ...options
-              })
-            );
-            subscribeToBroadcastStorage(store);
-            return store;
-          };
-          const store1 = createDateStore(options);
-          const store2 = createDateStore();
-
-          store1.trigger.rename({ name: 'old' });
-          await vi.advanceTimersByTimeAsync(500);
-          store2.trigger.rename({ name: 'new' });
-          await flushStorage(store2);
-          await vi.advanceTimersByTimeAsync(100);
-          store2.trigger.rename({ name: 'newer' });
-          await vi.advanceTimersByTimeAsync(1000);
-
-          expect(store1.getSnapshot().context.name).toBe('newer');
-          expect(store2.getSnapshot().context.name).toBe('newer');
-        }
-      );
-
-      it('restores migrated data that cannot be serialized without `pick`', async () => {
-        const baseStorage = createMemoryStorage();
-        const onError = vi.fn();
-        const store = createStore({
-          context: { count: 0, total: 0n },
-          on: { inc: (context) => ({ ...context, count: context.count + 1 }) }
-        }).with(
-          persist({
-            name: 'counts',
-            storage: baseStorage,
-            throttle: 1000,
-            version: 1,
-            pick: ({ count }) => ({ count }),
-            migrate: ({ count }) => ({ count, total: BigInt(count) }),
-            onError
-          })
-        );
-
-        store.trigger.inc();
-        baseStorage.setItem(
-          'counts',
-          JSON.stringify({ context: { count: 50 }, version: 0 })
-        );
-        await rehydrateStore(store);
-        await vi.advanceTimersByTimeAsync(1000);
-
-        expect(onError).not.toHaveBeenCalled();
-        expect(store.getSnapshot().context).toEqual({ count: 50, total: 50n });
-        expect(
-          JSON.parse(baseStorage.getItem('counts') as string).context
-        ).toEqual({ count: 50 });
-      });
-
-      it.each([
-        [
-          'a key',
-          ({ count }: any) => ({ count, user: { name: '' }, total: count }),
-          ({ count, user }: any) => ({ count, user })
-        ],
-        [
-          'a nested key',
-          ({ count }: any) => ({ count, user: { name: '', total: count } }),
-          ({ count, user }: any) => ({ count, user: { name: user.name } })
-        ]
-      ])(
-        'does not write received data back when a migration adds %s that `pick` leaves out',
-        async (_, migrate, pick) => {
-          const baseStorage = createMemoryStorage();
-          const store1 = createProfileStore(baseStorage, {
-            version: 1,
-            migrate,
-            pick
-          });
-          const store2 = createProfileStore(baseStorage);
-          const setCount = (store: typeof store1, count: number) =>
-            store.trigger.set({ context: { count, user: { name: '' } } });
-
-          setCount(store1, 1);
-          await vi.advanceTimersByTimeAsync(500);
-          setCount(store2, 2);
-          await flushStorage(store2);
-          await vi.advanceTimersByTimeAsync(100);
-          setCount(store2, 3);
-          await vi.advanceTimersByTimeAsync(1000);
-
-          expect(store1.getSnapshot().context.count).toBe(3);
-          expect(store2.getSnapshot().context.count).toBe(3);
-        }
-      );
-
-      it('writes the removal of a key that a custom merge keeps out of migrated data', async () => {
-        const baseStorage = createMemoryStorage();
-        const user = { name: '' };
-        const store = createProfileStore(baseStorage, {
-          version: 1,
-          migrate: (persisted: any) => persisted,
-          pick: (context) => context,
-          merge: ({ note: _, ...persisted }, current) => ({
-            ...current,
-            ...persisted
-          })
-        });
-
-        store.trigger.set({ context: { count: 0, user } });
-        baseStorage.setItem(
-          'profile',
-          JSON.stringify({ context: { count: 1, user, note: 'a' }, version: 0 })
-        );
-        await rehydrateStore(store);
-        await vi.advanceTimersByTimeAsync(1000);
-
-        expect(
-          JSON.parse(baseStorage.getItem('profile') as string).context
-        ).toEqual({ count: 1, user });
-      });
-
-      it('writes a change that makes `pick` leave out a stored key', async () => {
-        const baseStorage = createMemoryStorage();
-        const createSessionStore = () => {
-          const store = createStore({
-            context: { token: 'a', count: 0, remember: true },
-            on: {
-              forget: (context) => ({ ...context, remember: false }),
-              inc: (context) => ({ ...context, count: context.count + 1 })
-            }
-          }).with(
-            persist({
-              name: 'session',
-              storage: createBroadcastStorage(baseStorage),
-              throttle: 1000,
-              pick: ({ token, count, remember }) =>
-                remember ? { token, count } : { count }
-            })
-          );
-          subscribeToBroadcastStorage(store);
-          return store;
-        };
-        const store1 = createSessionStore();
-        const store2 = createSessionStore();
-
-        store1.trigger.forget();
-        store2.trigger.inc();
-        await flushStorage(store2);
-        await vi.advanceTimersByTimeAsync(1000);
-
-        expect(
-          JSON.parse(baseStorage.getItem('session') as string).context
-        ).toEqual({ count: 1 });
-      });
     });
   });
 

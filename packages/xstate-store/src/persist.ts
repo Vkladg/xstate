@@ -125,21 +125,15 @@ const PERSIST_REVISION: unique symbol = Symbol('xstate-store-persist-revision');
 const PERSIST_HISTORY_VERSION: unique symbol = Symbol(
   'xstate-store-persist-history-version'
 );
-const PERSIST_UPDATE_PENDING_WRITE: unique symbol = Symbol(
-  'xstate-store-persist-update-pending-write'
-);
 
 interface PersistInternals<TContext, TEvent extends EventObject = EventObject> {
   options: PersistOptions<TContext, TEvent>;
   storage: StateStorage;
   pendingContext: Partial<TContext> | null;
-  /**
-   * The value this store last read from or wrote to storage. Undefined while
-   * storage was empty, null after `clearStorage`.
-   */
+  /** The value this store last read from or wrote to storage. */
   lastStored?: string | null;
-  /** Whether a read value has the same data as `lastStored` (snapshots only). */
-  isUnchanged?: (raw: string) => boolean;
+  /** Set until the next rehydration, so that `undoRedo` can replay it safely. */
+  replacesPending?: boolean;
   pendingEvents: TEvent[] | null;
   pendingCheckpoint: unknown;
   flushTimeoutId: ReturnType<typeof setTimeout> | null;
@@ -189,24 +183,6 @@ function mergeContext<TContext>(
   return options.merge
     ? options.merge(persistedContext, currentContext)
     : { ...currentContext, ...persistedContext };
-}
-
-// Compares by value. Unknown class instances count as different, and so does
-// circular data, which overflows the stack.
-function isEqual(a: any, b: any): boolean {
-  if (Object.is(a, b)) return true;
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  const prototype = Object.getPrototypeOf(a);
-  if (prototype !== Object.getPrototypeOf(b)) return false;
-  if (a instanceof Date) return a.getTime() === b.getTime();
-  if (a instanceof Map || a instanceof Set) return isEqual([...a], [...b]);
-  if (Array.isArray(a) ? a.length !== b.length : prototype !== Object.prototype)
-    return false;
-  try {
-    return Object.keys({ ...a, ...b }).every((key) => isEqual(a[key], b[key]));
-  } catch {
-    return false;
-  }
 }
 
 function migrateIfNeeded<T>(
@@ -353,7 +329,7 @@ function readInitialState(internals: PersistInternals<any, any>) {
   try {
     const value = storage.getItem(options.name);
     if (!(value instanceof Promise)) {
-      internals.lastStored ??= value ?? undefined;
+      internals.lastStored ??= value;
       return value;
     }
     void value.catch((error) => options.onError?.(error));
@@ -393,57 +369,12 @@ function persistSnapshotFromLogic<
         parsed.context,
         parsed.version
       );
-      return mergeContext(options, persisted, snapshot.context);
+      return { context: mergeContext(options, persisted, snapshot.context) };
     } catch (error) {
       options.onError?.(error);
       return undefined;
     }
   }
-
-  // The context as it would be read back after writing it
-  function readBack(context: TContext) {
-    const { pick, version = 0 } = options;
-    return deserializeValue(
-      options,
-      serializeValue(options, {
-        context: pick ? pick(context) : context,
-        version
-      })
-    ).context;
-  }
-
-  // The stored context in the shape of the current version
-  function readStored(raw: string) {
-    const { migrate, version = 0 } = options;
-    const stored = deserializeValue(options, raw);
-    return migrate && stored.version !== version
-      ? readBack(migrate(stored.context, stored.version))
-      : stored.context;
-  }
-
-  // Whether writing the context would leave the stored data as it is
-  function isStored(context: TContext, raw: string) {
-    try {
-      // Read again, because `merge` may have changed the first copy
-      return isEqual(readBack(context), readStored(raw));
-    } catch {
-      return false;
-    }
-  }
-
-  internals.isUnchanged = (raw) => {
-    const { lastStored } = internals;
-    if (lastStored === raw) return true;
-    if (lastStored === null) return false;
-    if (lastStored === undefined) {
-      return isStored(logic.getInitialSnapshot().context, raw);
-    }
-    try {
-      return isEqual(readStored(lastStored), readStored(raw));
-    } catch {
-      return false;
-    }
-  };
 
   const enhancedLogic: AnyStoreLogic = {
     ...logic,
@@ -454,7 +385,7 @@ function persistSnapshotFromLogic<
       const restored = raw == null ? undefined : restoreContext(raw, base);
       return {
         ...base,
-        context: restored ?? base.context,
+        ...restored,
         _persist: { hydrated: raw !== undefined },
         [PERSIST_INTERNALS]: internals
       };
@@ -465,29 +396,17 @@ function persistSnapshotFromLogic<
         const restored = event.state
           ? restoreContext(event.state, snapshot)
           : undefined;
-        const revision = internals.lastScheduledRevision;
-        // A throttled write from before this read would overwrite newer data.
-        // Write only what the merge kept from this store: writing the stored
-        // data back would make other tabs reload it over their own changes.
-        const updatePendingWrite = () => {
-          if (
-            restored &&
-            internals.pendingContext &&
-            internals.lastScheduledRevision === revision
-          ) {
-            internals.pendingContext = isStored(restored, event.state)
-              ? null
-              : restored;
-          }
-        };
+        if (restored && internals.replacesPending && internals.pendingContext) {
+          internals.pendingContext = restored.context;
+        }
+        internals.replacesPending = false;
         return [
           {
             ...snapshot,
-            context: restored ?? snapshot.context,
-            _persist: { ...snapshot._persist, hydrated: true },
-            [PERSIST_UPDATE_PENDING_WRITE]: updatePendingWrite
+            ...restored,
+            _persist: { ...snapshot._persist, hydrated: true }
           },
-          [updatePendingWrite]
+          []
         ];
       }
 
@@ -622,24 +541,20 @@ function persistEventFromLogic<
             []
           ];
         }
-        const revision = internals.lastScheduledRevision;
-        // A throttled write from before this read would overwrite newer data
-        const dropPendingWrite = () => {
-          if (internals.lastScheduledRevision === revision) {
-            internals.pendingEvents = null;
-            internals.pendingCheckpoint = null;
-          }
-        };
+        if (internals.replacesPending) {
+          internals.pendingEvents = null;
+          internals.pendingCheckpoint = null;
+        }
+        internals.replacesPending = false;
         return [
           {
             ...restored,
             [PERSIST_REVISION]: snapshot[PERSIST_REVISION],
             [PERSIST_HISTORY_VERSION]: snapshot[PERSIST_HISTORY_VERSION],
             _persist,
-            [PERSIST_INTERNALS]: internals,
-            [PERSIST_UPDATE_PENDING_WRITE]: dropPendingWrite
+            [PERSIST_INTERNALS]: internals
           },
-          [dropPendingWrite]
+          []
         ];
       }
 
@@ -929,7 +844,6 @@ export function clearStorage(store: {
   internals.pendingContext = null;
   internals.pendingEvents = null;
   internals.pendingCheckpoint = null;
-  internals.lastStored = null;
   if (isEventStrategy(internals.options)) {
     internals.historyVersion++;
   }
@@ -957,11 +871,7 @@ export function clearStorage(store: {
 export function flushStorage(store: {
   getSnapshot: () => any;
 }): void | Promise<void> {
-  const internals = getPersistInternals(store, 'flushStorage');
-  // Subscribers run before effects, so a rehydration may not have updated the
-  // pending write yet
-  store.getSnapshot()[PERSIST_UPDATE_PENDING_WRITE]?.();
-  return drain(internals);
+  return drain(getPersistInternals(store, 'flushStorage'));
 }
 
 // Callbacks such as `onDone` may send events that queue more writes; wait
@@ -1013,39 +923,24 @@ export function rehydrateStore(store: {
   getSnapshot: () => any;
   send: (event: any) => void;
 }): Promise<void> {
-  return readAndRehydrate(store);
+  return readAndRehydrate(store, false);
 }
 
 async function readAndRehydrate(
   store: { getSnapshot: () => any; send: (event: any) => void },
-  fromBroadcast?: boolean
+  fromBroadcast: boolean
 ): Promise<void> {
   const internals = getPersistInternals(store, 'rehydrateStore');
-  const { options, storage } = internals;
-  const { merge, pick = (context: any) => context } =
-    options as PersistSnapshotOptions;
-  const { lastStored, lastScheduledRevision: revision } = internals;
-  const { context } = store.getSnapshot();
-  const data = await storage.getItem(options.name);
-  // Another tab may save without changing the data. Keep a pending change then.
-  const keepPending =
-    fromBroadcast &&
-    data &&
-    internals.pendingContext &&
-    internals.isUnchanged?.(data);
-  // A write that finished during the read is newer
-  if (internals.lastStored === lastStored) {
-    internals.lastStored = data ?? undefined;
-  }
-  if (keepPending) return;
-  if (
-    !merge &&
-    internals.lastScheduledRevision !== revision &&
-    !isEqual(pick(context), pick(store.getSnapshot().context))
-  ) {
-    // A change saved during the read is newer than the data that was read
-    return;
-  }
+  const { lastStored, lastScheduledRevision } = internals;
+  const data = await internals.storage.getItem(internals.options.name);
+  const isPending = internals.pendingContext ?? internals.pendingEvents;
+  // Another tab saved the same data again, so keep the pending change
+  if (fromBroadcast && isPending && data === internals.lastStored) return;
+  // A change or a write of this store during the read is newer than the data
+  internals.replacesPending =
+    lastStored === internals.lastStored &&
+    lastScheduledRevision === internals.lastScheduledRevision;
+  if (internals.replacesPending) internals.lastStored = data;
   store.send({ type: PERSIST_REHYDRATE_EVENT_TYPE, state: data });
 }
 
