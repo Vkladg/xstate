@@ -1145,6 +1145,36 @@ describe('broadcast storage', () => {
     sender.close();
   });
 
+  it('reports a failed rehydrate read through onError', async () => {
+    const error = new Error('read failed');
+    const onError = vi.fn();
+    const baseStorage: StateStorage = {
+      ...createMemoryStorage(),
+      getItem: () => Promise.reject(error)
+    };
+    const store = createStore({
+      context: { count: 0 },
+      on: { inc: (context) => ({ count: context.count + 1 }) }
+    }).with(
+      persist({
+        name: 'counter',
+        storage: createBroadcastStorage(baseStorage),
+        skipHydration: true,
+        onError
+      })
+    );
+    const unsubscribe = subscribeToBroadcastStorage(store);
+    const sender = new MockBroadcastChannel('xstate-store');
+
+    sender.postMessage({ type: 'xstate-store-update', name: 'counter' });
+    await waitForMicrotask();
+
+    expect(onError).toHaveBeenCalledExactlyOnceWith(error);
+
+    unsubscribe();
+    sender.close();
+  });
+
   it('throws when subscribing a store without broadcast storage', () => {
     const store = createCounterStore(createMemoryStorage());
 
